@@ -1,0 +1,90 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  Scrapes Ohio SOS Business Reports page on the second Sunday of each month
+  and uploads all report files to an S3 bucket.
+
+Parameters:
+  S3Bucket:
+    Type: String
+    Description: Name of the S3 bucket to deliver reports to
+  S3Prefix:
+    Type: String
+    Default: ohio-sos/business-reports/
+    Description: S3 key prefix (folder path) for uploaded files
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 300          # 5 minutes — generous for large file downloads
+    MemorySize: 512
+    Environment:
+      Variables:
+        S3_BUCKET: !Ref S3Bucket
+        S3_PREFIX: !Ref S3Prefix
+
+Resources:
+
+  OhioSOSReportsBucket:
+    Type: AWS::S3::Bucket
+    # Only created when you don't already have a bucket. If you pass an
+    # existing bucket name via S3Bucket parameter, remove this resource and
+    # update the IAM policy below to reference the bucket by name directly.
+    Condition: CreateBucket
+    Properties:
+      BucketName: !Ref S3Bucket
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+
+  ScraperFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ohio-sos-business-reports-scraper
+      CodeUri: src/
+      Handler: handler.lambda_handler
+      Description: Downloads Ohio SOS business report files and delivers them to S3
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref S3Bucket
+      Events:
+        SecondSundaySchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: ohio-sos-second-sunday
+            Description: Fires on the second Sunday of each month at 06:00 UTC
+            # EventBridge cron: minute hour day-of-month month day-of-week year
+            # SUN#2 = second Sunday of the month
+            ScheduleExpression: "cron(0 6 ? * SUN#2 *)"
+            State: ENABLED
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+              MaximumEventAgeInSeconds: 3600
+
+  ScraperFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ScraperFunction}"
+      RetentionInDays: 90
+
+Conditions:
+  # Set this condition to false if you're supplying a pre-existing bucket
+  CreateBucket: !Equals [!Ref AWS::NoValue, !Ref AWS::NoValue]
+
+Outputs:
+  FunctionName:
+    Value: !Ref ScraperFunction
+  FunctionArn:
+    Value: !GetAtt ScraperFunction.Arn
+  ScheduleArn:
+    Value: !GetAtt ScraperFunctionSecondSundaySchedule.Arn
+  S3Bucket:
+    Value: !Ref S3Bucket
+  S3Prefix:
+    Value: !Ref S3Prefix
